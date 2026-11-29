@@ -176,7 +176,7 @@ all → dist-addons → addons → dist → simulator → check + deps
 
 1. проверяет системные зависимости (цель `check`);
 2. собирает из исходников то, чего нет в пакетах, в `.deps/install`
-   (исходники — в `.deps/src`): `vsg` v1.1.16, `vsgXchange` v1.1.14,
+   (исходники — в `.deps/src`): `vsg` v1.1.18, `vsgXchange` v1.1.15,
    `vsgImGui` (ветка `master-RRS`), `KTX` (коммит `983695c105618462b8e96458b378222e99faec98`),
    а `sol2` и `SFML` — только если их системных CMake-конфигураций не нашлось.
 
@@ -305,7 +305,7 @@ make -f scripts/Makefile.linux clean BUILD_DIR=build-debug \
 DEPS="$PWD/.deps/install"
 
 # VulkanSceneGraph: ShaderCompiler обязателен, ShaderOptimizer выключен
-git clone --depth 1 --branch v1.1.16 \
+git clone --depth 1 --branch v1.1.18 \
     https://github.com/vsg-dev/VulkanSceneGraph.git .deps/src/vsg
 cmake -S .deps/src/vsg -B .deps/src/vsg/build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
@@ -316,7 +316,7 @@ cmake --build .deps/src/vsg/build -j "$(nproc)"
 cmake --install .deps/src/vsg/build
 
 # vsgXchange
-git clone --depth 1 --branch v1.1.14 \
+git clone --depth 1 --branch v1.1.15 \
     https://github.com/vsg-dev/vsgXchange.git .deps/src/vsgXchange
 cmake -S .deps/src/vsgXchange -B .deps/src/vsgXchange/build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
@@ -387,8 +387,10 @@ cd bin
   и симулятор с вьювером падают с `not compiled with GLSLang`.
 - **`SFML 3.0` и `sol2 3.5`** берутся пакетами; из исходников скрипт собирает их
   только если системных конфигураций нет.
-- **Версии** зависимостей по умолчанию совпадают с Dockerfile и переопределяются
-  переменными сборки make: `VSG_VERSION`, `VSGXCHANGE_VERSION`, `VSGIMGUI_VERSION`,
+- **Версии** зависимостей задаются в одном файле — `scripts/versions.env`; его
+  подключают `scripts/build_linux.sh` и `scripts/Makefile.linux`, а те же значения
+  по умолчанию повторены в `ARG` у `Dockerfile.ubuntu26.04`. Переопределяются
+  переменными окружения: `VSG_VERSION`, `VSGXCHANGE_VERSION`, `VSGIMGUI_VERSION`,
   `SOL2_VERSION`, `KTX_VERSION`.
 - **Совместимость с системой**: нативная сборка работает только на Убунту 26.04
   и новее (glibc 2.42); Docker-сборка переносима между хостами.
@@ -398,7 +400,7 @@ cd bin
 1. **Стадия `deps`** — системные пакеты Убунту 26.04 (CMake 4.2, Ninja, Qt 6.10,
    Vulkan, glslang, OpenAL, Lua 5.4, assimp, FreeType, SFML 3.0, sol2, X11/xcb)
    и исходники, собранные вручную в `/opt/rrs-deps`:
-   `vsg` v1.1.16, `vsgXchange` v1.1.14, `vsgImGui` (ветка `master-RRS`),
+   `vsg` v1.1.18, `vsgXchange` v1.1.15, `vsgImGui` (ветка `master-RRS`),
    `KTX-Software` (конкретный коммит `main`, см. ниже).
 2. **Стадия `build`** — сборка самого симулятора (`cmake --build` и
    `cmake --install`) в `/opt/rrs-dist`, копирование `bin/`, `lib/`, `modules/`,
@@ -408,7 +410,8 @@ cd bin
 
 Слои кешируются: при изменении только кода RRS пересобирается последняя стадия.
 
-Версии зависимостей задаются через `ARG` в Dockerfile или переменные окружения
+Версии зависимостей задаются через `ARG` в Dockerfile (значения по умолчанию —
+те же, что в `scripts/versions.env`) или переменные окружения
 (`VSG_VERSION`, `VSGXCHANGE_VERSION`, `VSGIMGUI_VERSION`, `KTX_VERSION`).
 При их изменении собирайте с `--no-cache`.
 

@@ -15,9 +15,12 @@ ARG RRS_DEPS_PREFIX=/opt/rrs-deps
 # Версии зависимостей, которых нет в репозиториях Убунту 26.04
 # (можно переопределить при сборке образа)
 ARG VSG_REPO=https://github.com/vsg-dev/VulkanSceneGraph.git
-ARG VSG_VERSION=v1.1.17
+# v1.1.18 — минимум: в 1.1.16/1.1.17 нет vsg::ShadowMapBiasValue
+# (src/viewer/src/RouteViewer.cpp).
+ARG VSG_VERSION=v1.1.18
 ARG VSGXCHANGE_REPO=https://github.com/vsg-dev/vsgXchange.git
-ARG VSGXCHANGE_VERSION=v1.1.14
+# v1.1.15 — первая версия, собираемая с KTX2.
+ARG VSGXCHANGE_VERSION=v1.1.15
 ARG VSGIMGUI_REPO=https://github.com/maisvendoo/vsgImGui.git
 ARG VSGIMGUI_VERSION=master-RRS
 ARG KTX_REPO=https://github.com/KhronosGroup/KTX-Software.git
