@@ -12,6 +12,10 @@
 #
 # Результат: bin, lib, modules, plugins, sdk, routes (маршруты).
 #
+# Аддоны и образ AppImage по умолчанию НЕ собираются — как и make-цель all,
+# в которую они не входят. Включаются явными флагами --addons и --appimage;
+# их результат попадает в тот же каталог <результат>.
+#
 # Маршруты не входят в образ (это сотни мегабайт, не нужные для сборки),
 # поэтому после выгрузки артефактов каталоги из routes/ копируются
 # в <результат>/routes — см. scripts/routes-copy.sh.
@@ -22,6 +26,8 @@
 #   ./scripts/build_docker.sh --build-only             # только образ
 #   ./scripts/build_docker.sh --no-build --output dist # только выгрузка артефактов
 #   ./scripts/build_docker.sh --routes experimental-polygon_v2.0_ktx
+#   ./scripts/build_docker.sh --addons                 # + аддоны
+#   ./scripts/build_docker.sh --appimage               # + образ AppImage
 #
 set -euo pipefail
 
@@ -43,6 +49,21 @@ INSTALL_PREFIX="${RRS_ARTIFACT_PREFIX:-/opt/rrs-dist}"
 # Маршруты: каталог-источник и что копировать (all | none | список через запятую)
 ROUTES_SRC="${RRS_ROUTES_SRC:-${ROOT_DIR}/routes}"
 ROUTES="${RRS_ROUTES:-all}"
+# Аддоны и образ AppImage по умолчанию НЕ собираются: их включают флагами
+# --addons/--appimage (или переменными окружения RRS_ADDONS/RRS_APPIMAGE).
+ADDONS="${RRS_ADDONS:-0}"
+APPIMAGE="${RRS_APPIMAGE:-0}"
+
+# Приводит значение к 1/0: принимает 1, on, true, yes (регистр не важен)
+rrs_flag() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        1 | on | true | yes) echo 1 ;;
+        *) echo 0 ;;
+    esac
+}
+
+ADDONS="$(rrs_flag "${ADDONS}")"
+APPIMAGE="$(rrs_flag "${APPIMAGE}")"
 
 # Версии зависимостей, собираемых из исходников внутри образа
 #VSG_VERSION="${VSG_VERSION:-v1.1.16}"
@@ -78,11 +99,16 @@ usage() {
       --routes СПИСОК    Какие маршруты положить в <результат>/routes:
                          all (по умолчанию) | none | имена через запятую
       --no-routes        Не копировать маршруты
+      --addons           Собрать аддоны (make dist-addons) и положить их
+                         в <результат> (по умолчанию не собираются)
+      --appimage         Собрать образ AppImage и положить его в <результат>
+                         (по умолчанию не собирается)
   -h, --help             Показать эту справку
 
 Переменные окружения: RRS_DOCKER_IMAGE, RRS_DOCKER_OUTPUT, RRS_DOCKERFILE,
-RRS_BUILD_TYPE, RRS_JOBS, RRS_ROUTES_SRC, RRS_ROUTES, VSG_VERSION,
-VSGXCHANGE_VERSION, VSGIMGUI_VERSION, KTX_VERSION, DOCKER.
+RRS_BUILD_TYPE, RRS_JOBS, RRS_ROUTES_SRC, RRS_ROUTES, RRS_ADDONS,
+RRS_APPIMAGE, VSG_VERSION, VSGXCHANGE_VERSION, VSGIMGUI_VERSION,
+KTX_VERSION, DOCKER.
 
 Примечание: штатный docker build (без BuildKit) не учитывает значения ARG в
 ключе кеша. Если меняете версии зависимостей через переменные окружения,
@@ -104,6 +130,8 @@ while [[ $# -gt 0 ]]; do
       --pull)              PULL=1; shift ;;
       --routes)            ROUTES="$2"; shift 2 ;;
       --no-routes)         ROUTES="none"; shift ;;
+      --addons)            ADDONS=1; shift ;;
+      --appimage)          APPIMAGE=1; shift ;;
       -h | --help)         usage; exit 0 ;;
       *) echo "Неизвестный параметр: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -153,8 +181,10 @@ if [[ "$DO_BUILD" -eq 1 ]]; then
       --build-arg "VSGIMGUI_REPO=${VSGIMGUI_REPO}"
       --build-arg "VSGIMGUI_VERSION=${VSGIMGUI_VERSION}"
       --build-arg "KTX_REPO=${KTX_REPO}"
-      --build-arg "KTX_VERSION=${KTX_VERSION}"
-      --build-arg "RRS_ARTIFACT_PREFIX=${INSTALL_PREFIX}"
+      --build-arg "KTX_VERSION=${KTX_VERSION}" \
+      --build-arg "RRS_ARTIFACT_PREFIX=${INSTALL_PREFIX}" \
+      --build-arg "RRS_ADDONS=$([ "${ADDONS}" -eq 1 ] && echo ON || echo OFF)" \
+      --build-arg "RRS_APPIMAGE=$([ "${APPIMAGE}" -eq 1 ] && echo ON || echo OFF)"
     )
 
     # В режиме --deps-only собирается только стадия deps, и складывать её
@@ -226,6 +256,25 @@ if [[ "$EXPORT" -eq 1 ]]; then
     # В образе их нет (сотни мегабайт, для сборки не нужны), поэтому копируем
     # каталоги маршрутов из исходного дерева в <результат>/routes.
     rrs_copy_routes "${ROUTES_SRC}" "${OUTPUT_DIR}/routes" "${ROUTES}"
+
+    # --- Аддоны и AppImage ----------------------------------------------------
+    # Проверяем не флаг, а результат: аддоны могли не собраться (манифест,
+    # поле install=false), а образ AppImage — не создаться, если make упал.
+    # modules/ есть в дистрибутиве всегда, поэтому печатаем его содержимое, а
+    # предупреждаем только когда каталога нет вовсе.
+    if [[ "$ADDONS" -eq 1 ]]; then
+        if [[ -d "${OUTPUT_DIR}/modules" ]]; then
+            echo "==> Аддоны в ${OUTPUT_DIR}/modules: $(ls "${OUTPUT_DIR}/modules" | sort | tr '\n' ' ')"
+        else
+            echo "ВНИМАНИЕ: аддоны запрошены (--addons), но каталога ${OUTPUT_DIR}/modules нет." >&2
+        fi
+    fi
+
+    if [[ "$APPIMAGE" -eq 1 ]]; then
+        if ! find "${OUTPUT_DIR}" -maxdepth 1 -name '*.AppImage' -print -quit 2>/dev/null | grep -q .; then
+            echo "ВНИМАНИЕ: образ AppImage запрошен (--appimage), но не найден в ${OUTPUT_DIR}." >&2
+        fi
+    fi
 
     echo
     echo "==> Готово. Результат сборки: ${OUTPUT_DIR}"

@@ -40,3 +40,8 @@ external_addons/
 
 # Сторонняя разработка (аддоны и вспомогательные инструменты), не входящая в репозиторий
 third_party/
+
+# Каталог упаковки AppImage целью appimage (scripts/Makefile.linux): /appimage/
+# Ведущий «/» обязателен: без него правило отсекает и scripts/appimage/ с файлами
+# образа (AppRun, collect-libs.sh, RRS.desktop.in).
+/appimage/

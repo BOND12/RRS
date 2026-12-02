@@ -22,6 +22,9 @@
 - примерно 25 ГБ свободного места (образ + кеш сборки);
 - место под результат: около 550 МБ на `dist/` без маршрутов и до 1,3 ГБ —
   со всеми четырьмя тестовыми маршрутами;
+- если нужен AppImage (цель `appimage`, в `all` не входит): ещё до 6 ГБ на
+  `appimage/` — там остаётся
+  и каталог `AppDir`, и сам образ; `appimagetool` в Docker-образе уже установлен;
 - 64-разрядная ОС (артефакты собираются под `x86_64`).
 
 ## Быстрый старт
@@ -63,11 +66,23 @@ dist/
 | `./scripts/build_docker.sh --routes experimental-polygon_v2.0_ktx` | положить в `dist/routes/` только один маршрут |
 | `./scripts/build_docker.sh --routes none` | не копировать маршруты вообще |
 | `RRS_ROUTES=... ./scripts/build_docker.sh` | то же через переменные `RRS_ROUTES` / `RRS_ROUTES_SRC` |
+| `./scripts/build_docker.sh --addons` | собрать аддоны (`make dist-addons`) и положить их в `dist/` |
+| `./scripts/build_docker.sh --appimage` | собрать образ `RRS-x86_64.AppImage` и положить его в `dist/` |
 
-Сборка без Docker описана ниже (раздел «Сборка без Docker»): обёртка
-`../scripts/build_linux.sh` вызывает цели `scripts/Makefile.linux`, например
-`./scripts/build_linux.sh` — все этапы, `./scripts/build_linux.sh dist ROUTES=none`
-— комплект без маршрутов.
+Аддоны и образ AppImage по умолчанию **не собираются** — как и цель `all`,
+в которую они не входят. Оба флага независимы, их можно комбинировать; оба
+работают и через переменные `RRS_ADDONS` / `RRS_APPIMAGE` (`1`/`on`/`true`).
+Собираются они внутри образа, а готовые файлы выгружаются вместе с
+`bin`, `lib`, `modules` — отдельных ключей для выгрузки не нужно. Аддоны
+клонируются по сети, поэтому такая сборка требует доступа в интернет и
+занимает заметно больше времени; список аддонов и их ветки берутся из
+`scripts/addonsBuilding/addons.yml`.
+
+Сборка без Docker описана ниже (раздел «Сборка без Docker»): обёртки
+`../scripts/build_linux.sh` и `../scripts/build_linux_with_addons.sh` вызывают
+цели `scripts/Makefile.linux`, например `./scripts/build_linux.sh` — только
+симулятор и дистрибутив, `./scripts/build_linux_with_addons.sh` — то же плюс
+аддоны, `./scripts/build_linux.sh dist ROUTES=none` — комплект без маршрутов.
 
 ## Ручная сборка в Docker (без скрипта)
 
@@ -83,14 +98,23 @@ docker rm "$CID"
 cp -a routes/. dist/routes/
 ```
 
+Аддоны и образ AppImage по умолчанию не собираются; при ручном запуске их
+включают аргументами `RRS_ADDONS` / `RRS_APPIMAGE`:
+
+```bash
+docker build -f Dockerfile.ubuntu26.04 -t rrs-build:ubuntu-26.04 \
+  --build-arg RRS_ADDONS=ON --build-arg RRS_APPIMAGE=ON .
+```
+
 ## Сборка без Docker (Убунту 26.04 и новее)
 
 Системные библиотеки ставятся пакетами дистрибутива, а то, чего в репозиториях
 Убунту нет — **VulkanSceneGraph, vsgXchange, vsgImGui и KTX** — собирается из
 исходников в локальный префикс `.deps/install`. Все шаги описаны целями
 [`../scripts/Makefile.linux`](../scripts/Makefile.linux); запускать их удобно
-через обёртку [`../scripts/build_linux.sh`](../scripts/build_linux.sh). Ниже
-описано, что именно делает каждая цель и как повторить это вручную.
+через обёртки [`../scripts/build_linux.sh`](../scripts/build_linux.sh) и
+[`../scripts/build_linux_with_addons.sh`](../scripts/build_linux_with_addons.sh).
+Ниже описано, что именно делает каждая цель и как повторить это вручную.
 
 ### 1. Системные пакеты
 
@@ -103,7 +127,8 @@ sudo apt install build-essential ninja-build pkg-config git cmake \
     libassimp-dev libfreetype-dev zlib1g-dev libpng-dev \
     libx11-dev libxcb1-dev libxkbcommon-x11-dev libwayland-dev \
     libxrandr-dev libxcursor-dev libxi-dev libudev-dev \
-    libsfml-dev sol2-dev python3 python3-yaml
+    libsfml-dev sol2-dev python3 python3-yaml \
+    squashfs-tools
 ```
 
 | Пакеты | Что дают |
@@ -119,6 +144,7 @@ sudo apt install build-essential ninja-build pkg-config git cmake \
 | `libassimp-dev`, `libfreetype-dev`, `zlib1g-dev`, `libpng-dev` | загрузка моделей, шрифты, сжатие текстур |
 | `libsfml-dev`, `sol2-dev` | SFML 3.0 для симулятора, Lua-биндинги |
 | `python3`, `python3-yaml` | загрузка и сборка аддонов: `scripts/addonsBuilding/addons.py` читает `addons.yml` |
+| `squashfs-tools` | упаковка AppImage: `mksquashfs`, который вызывает `appimagetool` |
 | `libx11-dev`, `libxcb1-dev`, `libxkbcommon-x11-dev`, `libwayland-dev`, `libxrandr-dev`, `libxcursor-dev`, `libxi-dev`, `libudev-dev` | окна и ввод Qt |
 
 Проверить, что всё нашлось (цель `check` сверяет инструменты, CMake-конфиги и
@@ -143,13 +169,15 @@ make -C . -f scripts/Makefile.linux dist JOBS=16
 
 | Цель | Что делает |
 |---|---|
-| `all` | все этапы по порядку зависимостей (цель по умолчанию) |
+| `all` | все этапы симулятора и аддонов по порядку зависимостей, без AppImage (цель по умолчанию) |
 | `check` | проверка инструментов и системных библиотек |
 | `deps` | сборка того, чего нет в пакетах, в `.deps/install` |
 | `simulator` | конфигурирование и сборка RRS в `build/` |
 | `dist` | `cmake --install`, артефакты и маршруты в `dist/` |
 | `addons` | загрузка и сборка аддонов в `external_addons/` |
 | `dist-addons` | перенос собранных аддонов в `dist/` |
+| `appimage` | упаковка `dist/` в `appimage/RRS-x86_64.AppImage` (зависит только от `dist`) |
+| `appimage-clean` | удаление каталога `appimage/` |
 | `clean` | полная очистка (см. ниже) |
 | `clean-artifacts` | очистка только `build/` и `dist/` |
 
@@ -161,6 +189,7 @@ make -C . -f scripts/Makefile.linux dist JOBS=16
 ./scripts/build_linux_with_addons.sh all JOBS=16    # все этапы, 16 задач сборки
 ./scripts/build_linux_with_addons.sh addons ADDONS_FLAGS=--only\ tep70
 ./scripts/build_linux_with_addons.sh dist-addons    # аддоны в dist/
+./scripts/build_linux.sh appimage APPIMAGE_FULL=0   # образ без данных и маршрутов
 ```
 
 Порядок шагов задаётся зависимостями целей, а не порядком в командной строке:
@@ -168,6 +197,9 @@ make -C . -f scripts/Makefile.linux dist JOBS=16
 ```
 all → dist-addons → addons → dist → simulator → check + deps
 ```
+
+AppImage в `all` не входит: образ собирается отдельной целью `appimage`
+(`appimage → dist`).
 
 Каждая цель выполняется один раз за запуск, поэтому `all` — полный цикл без
 повторных шагов. Цели работают независимо от текущего каталога.
@@ -206,6 +238,11 @@ all → dist-addons → addons → dist → simulator → check + deps
 | `DEPS_PREFIX`, `DEPS_SRC_DIR`, `EXTRA_PREFIX_PATH` | префикс зависимостей, исходники, дополнительный `CMAKE_PREFIX_PATH` |
 | `ROUTES`, `ROUTES_SRC` | список маршрутов (`all` / `none` / имена) и их исходный каталог |
 | `ADDONS_CONFIG`, `ADDONS_FLAGS`, `ADDONS_DIR`, `SDK_DIR` | конфиг аддонов, флаги `addons.py`, каталог аддонов, каталог SDK |
+| `APPIMAGE_DIR`, `APPIMAGE_NAME`, `APPIMAGE_ARCH` | каталог упаковки, имя образа и его архитектура |
+| `APPIMAGE_ENTRY` | точка входа из `bin/` (по умолчанию `launcher`) |
+| `APPIMAGE_FULL` | `1` — в образ входят `data/` и `routes/`, `0` — только симулятор |
+| `APPIMAGE_EXCLUDE` | файл со списком исключаемых файлов для `appimagetool` |
+| `APPIMAGETOOL`, `APPIMAGE_RUNTIME` | путь к `appimagetool` и к файлу runtime |
 
 ### 2.1 Аддоны (цели `addons` и `dist-addons`)
 
@@ -297,9 +334,77 @@ make -f scripts/Makefile.linux clean BUILD_DIR=build-debug \
   собираются заново — это 10–20 минут; если пересборка не нужна, собирайте
   зависимости отдельно: `./scripts/build_linux.sh deps`.
 
+### 2.3 AppImage (цель `appimage`)
+
+Цель собирает из готового `dist/` один самодостаточный файл
+`appimage/RRS-x86_64.AppImage`, который запускается без установки:
+
+```bash
+./scripts/build_linux.sh appimage            # полный образ: data + маршруты
+./scripts/build_linux.sh appimage APPIMAGE_FULL=0   # только симулятор, быстрая проверка
+```
+
+Что происходит:
+
+1. `dist/` копируется в `appimage/AppDir/`;
+2. `scripts/appimage/collect-libs.sh` переносит в `AppDir/usr/plugins` плагины
+   Qt (платформы, стили, форматы изображений) и копирует в `AppDir/usr/lib` все
+   библиотеки, от которых зависят бинарники, модули и плагины;
+3. `appimagetool` упаковывает `AppDir` в `appimage/RRS-x86_64.AppImage`.
+
+Что не упаковывается: glibc и загрузчик (`ld-linux`) — образ запускается на
+любом дистрибутиве с подходящим glibc, а не только на том, где собирался.
+Остальные системные библиотеки (Qt, Vulkan, OpenGL, X11, xcb, звук) лежат
+внутри образа.
+
+Требования к системе для упаковки:
+
+| Что | Зачем |
+|---|---|
+| `appimagetool` | упаковка `AppDir` в файл; ставится отдельно, в make не скачивается |
+| `squashfs-tools` | `mksquashfs`, который вызывает `appimagetool` |
+| `fuse3` (необязательно) | запуск образа без распаковки; если FUSE нет, make сам включает `APPIMAGE_EXTRACT_AND_RUN=1` |
+
+Установка `appimagetool` (один раз):
+
+```bash
+sudo curl -fSL -o /usr/local/bin/appimagetool \
+    https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+sudo chmod +x /usr/local/bin/appimagetool
+appimagetool --version
+```
+
+В Docker-образе (`Dockerfile.ubuntu26.04`) `appimagetool` уже установлен, и
+`appimage` работает сразу после `./scripts/build_docker.sh`.
+
+Запуск готового образа:
+
+```bash
+chmod +x appimage/RRS-x86_64.AppImage
+./appimage/RRS-x86_64.AppImage
+```
+
+Если FUSE в системе нет, образ запускается с распаковкой:
+
+```bash
+APPIMAGE_EXTRACT_AND_RUN=1 ./appimage/RRS-x86_64.AppImage
+```
+
+Особенности:
+
+- `appimage` зависит только от `dist`, поэтому образ можно собрать без аддонов:
+  `./scripts/build_linux.sh appimage`; по умолчанию (без аргументов) образ не
+  собирается — ни `build_linux.sh`, ни `build_linux_with_addons.sh`;
+- `APPIMAGE_FULL=0` исключает `data/` и `routes/` — образ выходит около
+  100 МБ вместо гигабайтов, это удобно для проверки самой упаковки;
+- `appimage-clean` удаляет каталог `appimage/` целиком (вместе с образом);
+- `clean` также убирает `appimage/`.
+
 ### 3. Ручная сборка (только cmake)
 
-Если скрипт по каким-то причинам не подходит, те же шаги командами:
+Если скрипт по каким-то причинам не подходит, те же шаги командами.
+Зависимости собираются статически (`BUILD_SHARED_LIBS=OFF`): библиотеки
+вкомпоновываются в исполняемые файлы, поэтому в `dist/lib` их нет.
 
 ```bash
 DEPS="$PWD/.deps/install"
@@ -308,7 +413,7 @@ DEPS="$PWD/.deps/install"
 git clone --depth 1 --branch v1.1.18 \
     https://github.com/vsg-dev/VulkanSceneGraph.git .deps/src/vsg
 cmake -S .deps/src/vsg -B .deps/src/vsg/build -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+      -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
       -DCMAKE_INSTALL_PREFIX="$DEPS" -DCMAKE_PREFIX_PATH="$DEPS" \
       -DVSG_SUPPORTS_ShaderCompiler=ON -DVSG_SUPPORTS_ShaderOptimizer=OFF \
       -DVSG_SUPPORTS_Windowing=ON
@@ -319,7 +424,7 @@ cmake --install .deps/src/vsg/build
 git clone --depth 1 --branch v1.1.15 \
     https://github.com/vsg-dev/vsgXchange.git .deps/src/vsgXchange
 cmake -S .deps/src/vsgXchange -B .deps/src/vsgXchange/build -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+      -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
       -DCMAKE_INSTALL_PREFIX="$DEPS" -DCMAKE_PREFIX_PATH="$DEPS"
 cmake --build .deps/src/vsgXchange/build -j "$(nproc)"
 cmake --install .deps/src/vsgXchange/build
@@ -329,7 +434,7 @@ cmake --install .deps/src/vsgXchange/build
 git clone --depth 1 --recursive --shallow-submodules --branch master-RRS \
     https://github.com/maisvendoo/vsgImGui.git .deps/src/vsgImGui
 cmake -S .deps/src/vsgImGui -B .deps/src/vsgImGui/build -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+      -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
       -DCMAKE_INSTALL_PREFIX="$DEPS" -DCMAKE_PREFIX_PATH="$DEPS"
 cmake --build .deps/src/vsgImGui/build -j "$(nproc)"
 cmake --install .deps/src/vsgImGui/build
@@ -341,7 +446,7 @@ git clone https://github.com/KhronosGroup/KTX-Software.git .deps/src/KTX-Softwar
 git -C .deps/src/KTX-Software fetch --depth 1 origin 983695c105618462b8e96458b378222e99faec98
 git -C .deps/src/KTX-Software checkout FETCH_HEAD
 cmake -S .deps/src/KTX-Software -B .deps/src/KTX-Software/build -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+      -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
       -DCMAKE_INSTALL_PREFIX="$DEPS" -DCMAKE_PREFIX_PATH="$DEPS" \
       -DKTX_FEATURE_TESTS=OFF -DKTX_FEATURE_TOOLS=OFF -DKTX_FEATURE_DOC=OFF \
       -DKTX_FEATURE_JNI=OFF -DKTX_FEATURE_PY=OFF \
@@ -486,7 +591,10 @@ sudo apt install libqt6core6t64 libqt6gui6 libqt6widgets6 libqt6network6 \
 - `LD_LIBRARY_PATH` при запуске задавать не нужно: у бинарников прописан RPATH
   на `../lib`;
 - без видеокарты `mesa-vulkan-drivers` даёт программный Vulkan (lavapipe), а без
-  дисплея помогает `xvfb` вместе с `QT_QPA_PLATFORM=xcb` и `LIBGL_ALWAYS_SOFTWARE=1`.
+  дисплея помогает `xvfb` вместе с `QT_QPA_PLATFORM=xcb` и `LIBGL_ALWAYS_SOFTWARE=1`;
+- AppImage (цель `appimage`) ничего из этого не требует: Qt, Vulkan, X11 и звук
+  лежат внутри образа, снаружи нужен только подходящий glibc — см.
+  «[AppImage](#23-appimage-цель-appimage)».
 
 Проверить, что на машине есть всё нужное (выводятся только ненайденные библиотеки;
 `modules/` указан в `LD_LIBRARY_PATH` потому, что `ldd` не смотрит в каталог самого
@@ -521,6 +629,8 @@ done | awk '/not found/{print $1}' | sort -u
 | `Could not load the Qt platform plugin "xcb"` | не установлен `qt6-qpa-plugins` |
 | `vsg::Instance::create(...) failed to create VkInstance` | нет Vulkan-драйвера: `sudo apt install mesa-vulkan-drivers` |
 | `Не найден .../Dockerfile.ubuntu26.04` | файл сборки переименован или отсутствует; путь можно задать через `RRS_DOCKERFILE` |
+| `ОШИБКА: не найден appimagetool` при `appimage` | установите `appimagetool` (см. «AppImage») или укажите путь: `APPIMAGETOOL=/path/to/appimagetool` |
+| `dlopen(): error ... libfuse.so.2` при запуске AppImage | нет FUSE: запускайте с `APPIMAGE_EXTRACT_AND_RUN=1` |
 | `Образ ... не найден` при `--no-build` | сначала соберите образ: `./scripts/build_docker.sh --build-only` |
 | Список маршрутов в лаунчере пуст | лаунчер запущен не из `bin/`; корень комплекта вычисляется от рабочего каталога, см. «Запуск собранного» |
 | В `dist/routes/` нет маршрутов | каталог `routes/` пуст или не загружен, либо задан `ROUTES=none`; список задаётся переменными `ROUTES` и `ROUTES_SRC` |

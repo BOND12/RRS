@@ -14,6 +14,15 @@ cmake-build-*
 dist
 .deps
 
+# Каталоги, которые скрипт сборки наполняет уже после docker build:
+#   appimage/        — AppDir и готовый AppImage (собирается целью appimage);
+#   external_addons/ — клоны аддонов (собираются целью addons);
+#   .verify/         — локальные проверки и логи.
+# Без этих исключений контекст сборки раздувался до ~10 ГБ.
+appimage
+external_addons
+.verify
+
 # Маршруты в образ не входят: в dist/routes/ их копирует скрипт сборки.
 # Без исключения каждый docker build тащил бы ~750 МБ контекста.
 routes

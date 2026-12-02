@@ -22,7 +22,7 @@
 #  Цели (порядок задаётся зависимостями, а не порядком в командной строке):
 #    all             — все этапы сборки (цель по умолчанию):
 #                      check + deps -> simulator -> dist -> addons ->
-#                      dist-addons;
+#                      dist-addons -> appimage;
 #    check           — проверка инструментов и системных библиотек;
 #    deps            — сборка зависимостей (VulkanSceneGraph, vsgXchange,
 #                      vsgImGui, sol2, SFML, KTX) в $(DEPS_PREFIX);
@@ -35,7 +35,13 @@
 #                      аддоны, которые не собрались, пропускаются с отчётом;
 #    dist-addons     — перенос собранных аддонов в $(DIST_DIR) (зависит от
 #                      addons): modules, cfg, data;
-#    clean           — полная очистка: build, dist, bin, lib,
+#    appimage        — упаковка $(DIST_DIR) в AppImage: копия дистрибутива
+#                      в $(APPIMAGE_DIR)/AppDir, системные библиотеки и
+#                      плагины Qt, затем appimagetool. Зависит только от
+#                      dist, поэтому образ собирается и без аддонов.
+#                      Результат: $(APPIMAGE_DIR)/$(APPIMAGE_NAME)-$(APPIMAGE_ARCH).AppImage;
+#    appimage-clean  — удаление каталога AppImage ($(APPIMAGE_DIR));
+#    clean           — полная очистка: build, dist, appimage, bin, lib,
 #                      modules, plugins, .deps, external_addons;
 #    clean-artifacts — очистка только build и dist (зависимости и аддоны
 #                      сохраняются).
@@ -44,6 +50,8 @@
 #    BUILD_DIR, DIST_DIR, BUILD_TYPE, JOBS, GENERATOR, CMAKE_ARGS,
 #    DEPS_PREFIX, DEPS_SRC_DIR, EXTRA_PREFIX_PATH,
 #    ROUTES, ROUTES_SRC, ADDONS_CONFIG, ADDONS_FLAGS, ADDONS_DIR, SDK_DIR,
+#    APPIMAGE_DIR, APPIMAGE_NAME, APPIMAGE_ARCH, APPIMAGE_ENTRY,
+#    APPIMAGE_FULL, APPIMAGE_EXCLUDE, APPIMAGETOOL, APPIMAGE_RUNTIME,
 #    PYTHON, VSG_VERSION, VSGXCHANGE_VERSION, VSGIMGUI_VERSION, SOL2_VERSION,
 #    KTX_VERSION, SFML_VERSION.
 #
@@ -57,8 +65,12 @@ SHELL := /bin/bash
 .ONESHELL:
 .DEFAULT_GOAL := all
 
-.PHONY: all check deps simulator dist addons dist-addons clean clean-artifacts
+.PHONY: all check deps simulator dist addons dist-addons \
+    appimage appimage-clean clean clean-artifacts
 
+# Порядок в all задан явно: make не должен запускать appimage параллельно с
+# dist-addons, иначе образ соберётся без аддонов. Внутри каждой цели
+# распараллеливание сохраняется (JOBS уходит в cmake --build).
 .NOTPARALLEL: all
 
 # --- Корень проекта --------------------------------------------------------
@@ -85,6 +97,29 @@ ADDONS_CONFIG  ?= $(ROOT_DIR)/scripts/addonsBuilding/addons.yml
 ADDONS_FLAGS   ?=
 ADDONS_DIR     ?= $(ROOT_DIR)/external_addons
 SDK_DIR        ?= $(DIST_DIR)/sdk
+
+# --- Упаковка AppImage -----------------------------------------------------
+# Каталог сборки образа, имя файла и точка входа (исполняемый файл из bin/).
+# APPIMAGE_FULL=0 — образ без данных и маршрутов (только симулятор).
+APPIMAGE_DIR     ?= $(ROOT_DIR)/appimage
+APPIMAGE_NAME    ?= RRS
+APPIMAGE_ARCH    ?= x86_64
+APPIMAGE_ENTRY   ?= launcher
+APPIMAGE_FULL    ?= 1
+# Файл со списками исключений для mksquashfs (передаётся в appimagetool).
+APPIMAGE_EXCLUDE ?=
+# Упаковщик: в системе его нет, ставится по инструкции
+# docs/HOWTOBUILD_Linux.md (в Docker-образе он уже установлен).
+APPIMAGETOOL     ?= appimagetool
+# Готовый runtime AppImage (type2-runtime). Если пусто, appimagetool скачает
+# его сам; переменная нужна для сборки без сети.
+APPIMAGE_RUNTIME ?=
+# Каталог плагинов Qt, из которого берутся платформенные плагины и стили.
+QMAKE            ?= $(shell command -v qmake6 2>/dev/null || command -v qmake 2>/dev/null)
+QT_PLUGINS_SRC   ?= $(if $(QMAKE),$(shell $(QMAKE) -query QT_INSTALL_PLUGINS 2>/dev/null))
+
+APPIMAGE_APPDIR  := $(APPIMAGE_DIR)/AppDir
+APPIMAGE_FILE    := $(APPIMAGE_DIR)/$(APPIMAGE_NAME)-$(APPIMAGE_ARCH).AppImage
 
 CMAKE ?= cmake
 GIT   ?= git
@@ -136,6 +171,9 @@ DEPS_STAMPS := \
 #   deps -> check -> simulator -> dist -> addons -> dist-addons
 # Цели очистки (clean, clean-artifacts) в all не входят. Каждая цель
 # выполняется один раз за запуск, поэтому повторов нет.
+# AppImage в all НЕ входит: образ собирается только явной целью appimage
+# (./scripts/build_linux.sh appimage или ./scripts/build_linux_with_addons.sh
+# appimage), потому что для него нужен appimagetool.
 all: dist-addons
 
 # --- Проверка окружения ----------------------------------------------------
@@ -198,7 +236,7 @@ $(DEPS_PREFIX)/lib/cmake/vsgXchange/vsgXchangeConfig.cmake: $(DEPS_PREFIX)/lib/c
 	    -DCMAKE_INSTALL_PREFIX="$(DEPS_PREFIX)" \
 	    -DCMAKE_PREFIX_PATH="$(DEPS_PREFIX)" \
 	    -DKtx_DIR="$(DEPS_PREFIX)/lib/cmake/ktx" \
-	    -DBUILD_SHARED_LIBS=ON \
+	    -DBUILD_SHARED_LIBS=OFF \
 	    -DCMAKE_INSTALL_RPATH='$$ORIGIN' \
 	    $(CMAKE_COMPAT)
 	$(CMAKE) --build "$$src/build" -j "$(JOBS)"
@@ -395,13 +433,33 @@ dist-addons: addons
 	    --manifest "$(ADDONS_DIR)/addons.manifest.json"
 
 
+# --- AppImage --------------------------------------------------------------
+# Образ собирается из готового дистрибутива: содержимое $(DIST_DIR) копируется
+# в $(APPIMAGE_DIR)/AppDir, туда же кладутся AppRun, .desktop и значок.
+# Цель зависит только от dist, поэтому образ можно собрать без аддонов:
+#   make -f scripts/Makefile.linux appimage
+# Сборка образа запускается только явно; в all она не входит.
+appimage: dist
+	@$(PYTHON) "$(ROOT_DIR)/scripts/make/appimage_build.py" \
+	    --root "$(ROOT_DIR)" --dist "$(DIST_DIR)" \
+	    --appdir "$(APPIMAGE_APPDIR)" --output "$(APPIMAGE_FILE)" \
+	    --tool "$(APPIMAGETOOL)" --arch "$(APPIMAGE_ARCH)" \
+	    --name "$(APPIMAGE_NAME)" --entry "$(APPIMAGE_ENTRY)" \
+	    --full "$(APPIMAGE_FULL)" --qt-plugins-src "$(QT_PLUGINS_SRC)" \
+	    --runtime "$(APPIMAGE_RUNTIME)" --exclude "$(APPIMAGE_EXCLUDE)"
+
+
+appimage-clean:
+	@echo "==> Очистка каталога AppImage: $(APPIMAGE_DIR)"
+	rm -rf "$(APPIMAGE_DIR)"
+
 # --- Очистка ---------------------------------------------------------------
 clean:
 	@echo "==> Полная очистка"
 	rm -rf "$(BUILD_DIR)" "$(DIST_DIR)" "$(DEPS_ROOT)" \
-	    "$(ROOT_DIR)/external_addons"
+	    "$(APPIMAGE_DIR)" "$(ROOT_DIR)/external_addons"
 	rm -rf "$(ROOT_DIR)/bin" "$(ROOT_DIR)/lib" "$(ROOT_DIR)/modules" "$(ROOT_DIR)/plugins"
-	echo "Удалены: build, dist, .deps, external_addons, bin, lib, modules, plugins"
+	echo "Удалены: build, dist, .deps, appimage, external_addons, bin, lib, modules, plugins"
 
 clean-artifacts:
 	@echo "==> Очистка артефактов: build и dist (зависимости и аддоны сохранены)"
