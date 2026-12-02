@@ -1,9 +1,16 @@
 # Убунту 26.04 LTS — базовый образ для сборки RRS.
-# Слои с зависимостями кешируются: при изменении только кода RRS
-# пересобирается лишь последняя стадия.
+#
+# Образ содержит ТОЛЬКО окружение сборки (системные пакеты и зависимости,
+# собранные из исходников в /opt/rrs-deps). Исходники RRS в образ не
+# копируются: scripts/build_docker.sh монтирует рабочую папку в контейнер
+# как /src/rrs, поэтому сборка идёт прямо в дереве проекта, а результат
+# (dist/, appimage/) остаётся у текущего пользователя без chown и docker cp.
+#
+# Слои с зависимостями кешируются: при изменении только кода RRS образ
+# вообще не пересобирается.
 
 # ---------------------------------------------------------------------------
-# Стадия 1: системные пакеты и зависимости, собранные из исходников
+# Единственная стадия: системные пакеты и зависимости, собранные из исходников
 # ---------------------------------------------------------------------------
 FROM ubuntu:26.04 AS deps
 
@@ -49,7 +56,7 @@ RUN apt-get update \
 #   Qt 6.10 (Core, Gui, Widgets, Xml, Network, OpenGL, Pdf, SerialBus, LinguistTools);
 #   SFML 3.0 — заменил сборку SFML из исходников;
 #   sol2 3.5 — заменил сборку sol2 из исходников;
-#   Vulkan + glslang, OpenAL, Lua 5.4, assimp, freetype, zlib, libpng;
+#   Vulkan + glslang, OpenAL, Lua 5.4, assimp, freetype, zlib, libpng, curl;
 #   X11/xcb/xkbcommon/wayland (нужны vsg и SFML для оконного ввода-вывода).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -73,6 +80,10 @@ RUN apt-get update \
         libfreetype-dev \
         zlib1g-dev \
         libpng-dev \
+        # libcurl — зависимость vsgXchange (vsgXchangeConfig.cmake вызывает
+        # find_dependency(CURL)); без него конфигурация RRS падает на
+        # graphics/CMakeLists.txt:11.
+        libcurl4-openssl-dev \
         libx11-dev \
         libxcb1-dev \
         libxkbcommon-x11-dev \
@@ -82,22 +93,39 @@ RUN apt-get update \
         libudev-dev \
         libwayland-dev \
         squashfs-tools \
-    && rm -rf /var/lib/apt/lists/*
+        # Инструменты сборки аддонов и упаковки AppImage (make вызывает их
+        # из scripts/make/*.py и scripts/addonsBuilding/addons.py):
+        #   python3 + python3-yaml — addons.py читает addons.yml;
+        #   file — обязателен для appimagetool, без него упаковка падает с
+        #   "file command is missing but required".
+        python3 \
+        python3-yaml \
+        file \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
 
 # ---------------------------------------------------------------------------
 # AppImage: appimagetool ставится из релиза AppImage (в make не скачивается).
-# squashfs-tools (mksquashfs) уже установлен выше, fuse3 нужен только для
-# запуска готового образа без распаковки — в контейнере FUSE обычно нет,
-# поэтому make сам включает APPIMAGE_EXTRACT_AND_RUN=1.
+# squashfs-tools (mksquashfs) установлен выше, fuse3 не нужен: appimagetool
+# распакован заранее, поэтому работает и без FUSE.
+#
+# Почему распакованный, а не сам AppImage: runtime AppImage при запуске создаёт
+# симлинку рядом с файлом, и под обычным пользователем в /usr/local/bin падает
+# ("could not create symlink", код 127). Распакованная версия запускается
+# любым пользователем.
 # ---------------------------------------------------------------------------
 ARG APPIMAGETOOL_VERSION=continuous
-# Имя переменной важно: runtime AppImage читает APPIMAGE_EXTRACT_AND_RUN
-# (с APPIMAGETOOL_EXTRACT_AND_RUN он не распаковывает образ, а пытается его
-# смонтировать и падает с кодом 127, если FUSE в контейнере нет).
 RUN curl -fSL "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage" \
-        -o /usr/local/bin/appimagetool \
+        -o /tmp/appimagetool.AppImage \
+    && chmod +x /tmp/appimagetool.AppImage \
+    && cd /tmp \
+    && APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool.AppImage --appimage-extract >/dev/null \
+    && rm -f /tmp/appimagetool.AppImage \
+    && mv /tmp/squashfs-root /opt/appimagetool \
+    && chmod -R a+rX /opt/appimagetool \
+    && printf '#!/bin/sh\nexec /opt/appimagetool/AppRun "$@"\n' > /usr/local/bin/appimagetool \
     && chmod +x /usr/local/bin/appimagetool \
-    && APPIMAGE_EXTRACT_AND_RUN=1 appimagetool --version
+    && appimagetool --version
 
 # ---------------------------------------------------------------------------
 # VulkanSceneGraph (vsg) — нет в репозиториях Убунту, собираем из исходников
@@ -177,100 +205,13 @@ RUN git clone "${KTX_REPO}" /src/ktx \
     && rm -rf /src/ktx
 
 # ---------------------------------------------------------------------------
-# Стадия 2: сборка RRS. Зависимости берутся из deps-стадии, поэтому
-# изменение исходников RRS не приводит к пересборке vsg и прочих тяжёлых
-# зависимостей — кеш docker переиспользует готовый слой.
+# Стадии сборки RRS здесь нет намеренно: исходники и сборка живут в рабочей
+# папке проекта, которую build_docker.sh монтирует как /src/rrs.
+# Поэтому:
+#   * docker build не копирует исходники (нет COPY . /src/rrs) и остаётся
+#     быстрым — пересобирается только при смене версий зависимостей;
+#   * сборка идёт прямо в этой папке, результат (dist/, appimage/) сразу
+#     принадлежит текущему пользователю;
+#   * маршруты попадают в dist/routes до упаковки AppImage, так как цель
+#     appimage зависит от dist, а dist раскладывает маршруты.
 # ---------------------------------------------------------------------------
-FROM deps AS build
-
-ARG RRS_DEPS_PREFIX=/opt/rrs-deps
-ARG BUILD_TYPE=Release
-# --build-arg JOBS=16 || -j 16
-ARG JOBS
-ARG CLIENT_BUILD=ON
-# Каталог, куда складываются артефакты (cmake --install + бинарники)
-ARG RRS_ARTIFACT_PREFIX=/opt/rrs-dist
-# Аддоны и образ AppImage по умолчанию НЕ собираются: обычная сборка образа
-# остаётся быстрой и не требует сети для клонирования восьми репозиториев
-# аддонов. Включаются флагами --addons/--appimage скрипта build_docker.sh
-# (переменные окружения RRS_ADDONS, RRS_APPIMAGE).
-ARG RRS_ADDONS=OFF
-ARG RRS_APPIMAGE=OFF
-
-# Инструменты аддонов: цель addons в scripts/Makefile.linux вызывает
-# scripts/addonsBuilding/addons.py, который читает addons.yml через PyYAML,
-# поэтому образу нужны python3 и модуль yaml. git и cmake в образе уже есть
-# (git установлен в стадии deps). Слой ставится до COPY, чтобы не зависеть
-# от изменений исходников и переиспользоваться из кеша.
-# file обязателен для appimagetool: без него упаковка образа падает с
-# "file command is missing but required".
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        python3 \
-        python3-yaml \
-        file \
-    && rm -rf /var/lib/apt/lists/* \
-    && python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
-
-COPY . /src/rrs
-
-# Каталог сборки лежит внутри исходников не случайно: проект задаёт
-# EXECUTABLE_OUTPUT_PATH/LIBRARY_OUTPUT_PATH относительными путями
-# ("../../bin", "../../lib"), которые CMake разрешает относительно каталога
-# сборки. При -B /build артефакты уехали бы в /bin и /lib корня контейнера.
-# CMAKE_CXX_STANDARD_LIBRARIES: при статической линковке (BUILD_SHARED_LIBS=OFF)
-# libSPIRV-Tools-opt.a требует символы SpirvTools, которые лежат в libSPIRV-Tools;
-# без этого линковка route_editor падает с undefined reference.
-RUN cmake -S /src/rrs -B /src/rrs/build -G Ninja \
-        -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
-        -DCMAKE_INSTALL_PREFIX="${RRS_ARTIFACT_PREFIX}" \
-        -DCMAKE_PREFIX_PATH="${RRS_DEPS_PREFIX}" \
-        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-        -DCLIENT_BUILD="${CLIENT_BUILD}" \
-        -DBUILD_TESTING=OFF \
-        -DCMAKE_CXX_STANDARD_LIBRARIES="-lSPIRV-Tools" \
-    && cmake --build /src/rrs/build -j "${JOBS:-$(nproc)}" \
-    && cmake --install /src/rrs/build \
-    && for d in bin lib modules plugins cfg data fonts themes; do \
-         if [ -d "/src/rrs/${d}" ]; then \
-             cp -a "/src/rrs/${d}" "${RRS_ARTIFACT_PREFIX}/"; \
-         fi; \
-       done \
-    && mkdir -p "${RRS_ARTIFACT_PREFIX}/logs" "${RRS_ARTIFACT_PREFIX}/screenshots" \
-    && if [ -f /src/rrs/docs/DIST_LINUX_README.md ]; then \
-         cp -a /src/rrs/docs/DIST_LINUX_README.md "${RRS_ARTIFACT_PREFIX}/README.md"; \
-       fi
-
-# Сборочное дерево тоже должно быть запускаемым: бинарники в /src/rrs/bin
-# ищут зависимости через $ORIGIN/../lib, поэтому копируем туда библиотеки
-# из deps-стадии (vsg, vsgXchange, vsgImGui, ktx).
-RUN cp -a "${RRS_DEPS_PREFIX}/lib/." "/src/rrs/lib/" \
-    && cp -a "${RRS_DEPS_PREFIX}/lib/." "${RRS_ARTIFACT_PREFIX}/lib/"
-
-# ---------------------------------------------------------------------------
-# Аддоны и AppImage — только по явному включению (ARG RRS_ADDONS,
-# ARG RRS_APPIMAGE). Результат кладётся в тот же каталог артефактов, поэтому
-# выгрузка build_docker.sh забирает аддоны и образ без отдельных ключей.
-#   * addons: цель dist-addons собирает аддоны по addons.yml и раскладывает
-#     только реально собранные (манифест, поле install) в dist/{modules,cfg,data};
-#   * appimage: цель appimage собирает образ из готового dist (appimagetool
-#     установлен в стадии deps, FUSE в контейнере нет — make сам включает
-#     APPIMAGE_EXTRACT_AND_RUN=1).
-# Маршрутов в образе нет (.dockerignore), поэтому dist_install.py лишь
-# предупреждает о пропуске — сборка не ломается.
-# ---------------------------------------------------------------------------
-RUN set -eu; \
-    if [ "${RRS_ADDONS}" = "ON" ]; then \
-        echo "==> Сборка аддонов"; \
-        make -C /src/rrs -f scripts/Makefile.linux dist-addons; \
-        for d in modules cfg data; do \
-            if [ -d "/src/rrs/dist/${d}" ]; then \
-                cp -a "/src/rrs/dist/${d}/." "${RRS_ARTIFACT_PREFIX}/${d}/"; \
-            fi; \
-        done; \
-    fi; \
-    if [ "${RRS_APPIMAGE}" = "ON" ]; then \
-        echo "==> Сборка образа AppImage"; \
-        make -C /src/rrs -f scripts/Makefile.linux appimage; \
-        cp -a /src/rrs/appimage/*.AppImage "${RRS_ARTIFACT_PREFIX}/"; \
-    fi

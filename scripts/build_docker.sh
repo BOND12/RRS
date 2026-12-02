@@ -3,52 +3,57 @@
 # Сборка RRS в Docker-контейнере на базе Убунту 26.04 LTS.
 #
 # Скрипт выполняет два шага:
-#   1. docker build  — собирает образ (зависимости + сам RRS);
-#   2. docker create/cp/rm — копирует результат сборки (/opt/rrs-dist) в
-#      локальный каталог и удаляет контейнер. Контейнер не запускается
-#      (кроме случая, когда нужно исправить владельца файлов прошлых запусков),
-#      поэтому после завершения ничего не остаётся ни в списке контейнеров,
-#      ни в списке образов, кроме самого образа сборки.
+#   1. docker build — собирает образ зависимостей (системные пакеты плюс
+#      vsg, vsgXchange, vsgImGui и KTX в /opt/rrs-deps). Исходники RRS в
+#      образ НЕ копируются, поэтому слой кешируется и не пересобирается
+#      при правках кода;
+#   2. docker run — монтирует ЭТУ рабочую папку как /src/rrs и собирает
+#      проект прямо в ней. Контейнер запускается под текущим пользователем
+#      (--user), поэтому dist/ и appimage/ сразу принадлежат ему: ни
+#      docker cp, ни исправления владельца не нужно.
 #
-# Результат: bin, lib, modules, plugins, sdk, routes (маршруты).
+# Каталог сборки у контейнера свой — build-docker/. Общий с нативной сборкой
+# build/ использовать нельзя: CMake хранит в кеше путь к исходникам, а внутри
+# контейнера он другой (/src/rrs), поэтому кеш пришлось бы выбрасывать.
+#
+# Результат: dist/ (bin, lib, modules, plugins, cfg, data, fonts, themes,
+# routes) и, при --appimage, appimage/RRS-x86_64.AppImage. Каталог сборки —
+# build-docker/.
+#
+# Маршруты: цель dist раскладывает их в dist/routes (scripts/make/dist_install.py),
+# а цель appimage зависит от dist. Значит маршруты копируются ДО упаковки и
+# попадают внутрь образа, а не после того, как он уже готов.
 #
 # Аддоны и образ AppImage по умолчанию НЕ собираются — как и make-цель all,
-# в которую они не входят. Включаются явными флагами --addons и --appimage;
-# их результат попадает в тот же каталог <результат>.
-#
-# Маршруты не входят в образ (это сотни мегабайт, не нужные для сборки),
-# поэтому после выгрузки артефактов каталоги из routes/ копируются
-# в <результат>/routes — см. scripts/routes-copy.sh.
+# в которую они не входят. Включаются явными флагами --addons и --appimage.
 #
 # Примеры:
 #   ./scripts/build_docker.sh
-#   ./scripts/build_docker.sh --jobs 16 --output dist
-#   ./scripts/build_docker.sh --build-only             # только образ
-#   ./scripts/build_docker.sh --no-build --output dist # только выгрузка артефактов
+#   ./scripts/build_docker.sh --jobs 16
+#   ./scripts/build_docker.sh --deps-only   # только образ зависимостей
+#   ./scripts/build_docker.sh --no-build    # не пересобирать образ
 #   ./scripts/build_docker.sh --routes experimental-polygon_v2.0_ktx
-#   ./scripts/build_docker.sh --addons                 # + аддоны
-#   ./scripts/build_docker.sh --appimage               # + образ AppImage
+#   ./scripts/build_docker.sh --addons      # + аддоны
+#   ./scripts/build_docker.sh --appimage    # + образ AppImage
 #
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# Копирование маршрутов в дерево результата
-# shellcheck source=routes-copy.sh
-. "${SCRIPT_DIR}/routes-copy.sh"
 # shellcheck source=versions.env
 . "${SCRIPT_DIR}/versions.env"
 
 # --- Значения по умолчанию (переопределяются переменными окружения) --------
 IMAGE="${RRS_DOCKER_IMAGE:-rrs-build:ubuntu-26.04}"
-OUTPUT_DIR="${RRS_DOCKER_OUTPUT:-${ROOT_DIR}/dist}"
 BUILD_TYPE="${RRS_BUILD_TYPE:-Release}"
 JOBS="${RRS_JOBS:-$(nproc)}"
-INSTALL_PREFIX="${RRS_ARTIFACT_PREFIX:-/opt/rrs-dist}"
 # Маршруты: каталог-источник и что копировать (all | none | список через запятую)
 ROUTES_SRC="${RRS_ROUTES_SRC:-${ROOT_DIR}/routes}"
 ROUTES="${RRS_ROUTES:-all}"
+# Каталог сборки контейнера (относительно /src/rrs): свой, чтобы не
+# конфликтовать с нативным build/ (см. шапку файла).
+BUILD_DIR="${RRS_BUILD_DIR:-build-docker}"
 # Аддоны и образ AppImage по умолчанию НЕ собираются: их включают флагами
 # --addons/--appimage (или переменными окружения RRS_ADDONS/RRS_APPIMAGE).
 ADDONS="${RRS_ADDONS:-0}"
@@ -65,50 +70,40 @@ rrs_flag() {
 ADDONS="$(rrs_flag "${ADDONS}")"
 APPIMAGE="$(rrs_flag "${APPIMAGE}")"
 
-# Версии зависимостей, собираемых из исходников внутри образа
-#VSG_VERSION="${VSG_VERSION:-v1.1.16}"
-#VSGXCHANGE_VERSION="${VSGXCHANGE_VERSION:-v1.1.14}"
-#VSGIMGUI_REPO="${VSGIMGUI_REPO:-https://github.com/maisvendoo/vsgImGui.git}"
-#VSGIMGUI_VERSION="${VSGIMGUI_VERSION:-master-RRS}"
-# KTX: пакета нет в Убунту 26.04, а релизы KTX не содержат ktxBasisParams::codec,
-# который нужен коду RRS. Поэтому собираем конкретный коммит ветки main.
-#KTX_VERSION="${KTX_VERSION:-983695c105618462b8e96458b378222e99faec98}"
-
 DOCKER_BIN="${DOCKER:-docker}"
 
 NO_CACHE=0
 PULL=0
 DO_BUILD=1
-EXPORT=1
 DEPS_ONLY=0
 
 usage() {
     cat <<EOF
 Использование: $(basename "$0") [параметры]
 
+Сборка идёт прямо в этой папке: она монтируется в контейнер как /src/rrs,
+поэтому результат (dist/, appimage/) остаётся здесь и принадлежит текущему
+пользователю. Копирования файлов в контейнер и обратно нет.
+
 Параметры:
   -i, --image ИМЯ        Имя образа (по умолчанию: ${IMAGE})
-  -o, --output КАТАЛОГ   Куда положить результат сборки (по умолчанию: ${OUTPUT_DIR})
   -t, --build-type ТИП   Тип сборки: Release | RelWithDebInfo | Debug (по умолчанию: ${BUILD_TYPE})
-      --deps-only        Собрать образ только с зависимостями
+      --deps-only        Собрать только образ зависимостей и выйти
   -j, --jobs N           Число параллельных задач (по умолчанию: ${JOBS})
-      --build-only       Только собрать образ, без выгрузки артефактов
-      --no-build         Не собирать образ, только выгрузить артефакты
+      --no-build         Не собирать образ, использовать существующий
       --no-cache         Собирать образ без кеша
       --pull             Обновить базовый образ перед сборкой
-      --routes СПИСОК    Какие маршруты положить в <результат>/routes:
+      --routes СПИСОК    Какие маршруты разложить в dist/routes:
                          all (по умолчанию) | none | имена через запятую
       --no-routes        Не копировать маршруты
-      --addons           Собрать аддоны (make dist-addons) и положить их
-                         в <результат> (по умолчанию не собираются)
-      --appimage         Собрать образ AppImage и положить его в <результат>
-                         (по умолчанию не собирается)
+      --addons           Собрать аддоны (make dist-addons)
+                         (по умолчанию не собираются)
+      --appimage         Собрать образ AppImage (по умолчанию не собирается)
   -h, --help             Показать эту справку
 
-Переменные окружения: RRS_DOCKER_IMAGE, RRS_DOCKER_OUTPUT, RRS_DOCKERFILE,
-RRS_BUILD_TYPE, RRS_JOBS, RRS_ROUTES_SRC, RRS_ROUTES, RRS_ADDONS,
-RRS_APPIMAGE, VSG_VERSION, VSGXCHANGE_VERSION, VSGIMGUI_VERSION,
-KTX_VERSION, DOCKER.
+Переменные окружения: RRS_DOCKER_IMAGE, RRS_DOCKERFILE, RRS_BUILD_TYPE,
+RRS_JOBS, RRS_BUILD_DIR, RRS_ROUTES_SRC, RRS_ROUTES, RRS_ADDONS, RRS_APPIMAGE,
+VSG_VERSION, VSGXCHANGE_VERSION, VSGIMGUI_VERSION, KTX_VERSION, DOCKER.
 
 Примечание: штатный docker build (без BuildKit) не учитывает значения ARG в
 ключе кеша. Если меняете версии зависимостей через переменные окружения,
@@ -120,10 +115,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
       -i | --image)        IMAGE="$2"; shift 2 ;;
-      -o | --output)       OUTPUT_DIR="$2"; shift 2 ;;
       -t | --build-type)   BUILD_TYPE="$2"; shift 2 ;;
       -j | --jobs)         JOBS="$2"; shift 2 ;;
-      --build-only)        DO_BUILD=1; EXPORT=0; shift ;;
       --no-build)          DO_BUILD=0; shift ;;
       --deps-only)         DEPS_ONLY=1; shift ;;
       --no-cache)          NO_CACHE=1; shift ;;
@@ -161,14 +154,13 @@ if [[ ! "$BUILD_TYPE" =~ ^(Release|RelWithDebInfo|Debug|MinSizeRel)$ ]]; then
     exit 2
 fi
 
-if [[ "$DO_BUILD" -eq 0 && "$EXPORT" -eq 0 ]]; then
-    echo "Ошибка: указаны --no-build и --build-only одновременно — делать нечего." >&2
-    exit 2
+if [[ ! -d "${ROUTES_SRC}" ]]; then
+    echo "ВНИМАНИЕ: каталог маршрутов ${ROUTES_SRC} не найден — маршруты пропущены." >&2
 fi
 
-# --- Сборка образа --------------------------------------------------------
+# --- Сборка образа зависимостей -------------------------------------------
 if [[ "$DO_BUILD" -eq 1 ]]; then
-    echo "==> Сборка образа '${IMAGE}' (тип сборки: ${BUILD_TYPE}, задач: ${JOBS})"
+    echo "==> Сборка образа зависимостей '${IMAGE}' (тип сборки: ${BUILD_TYPE}, задач: ${JOBS})"
 
     BUILD_ARGS=(
       --file "${DOCKERFILE}"
@@ -181,28 +173,16 @@ if [[ "$DO_BUILD" -eq 1 ]]; then
       --build-arg "VSGIMGUI_REPO=${VSGIMGUI_REPO}"
       --build-arg "VSGIMGUI_VERSION=${VSGIMGUI_VERSION}"
       --build-arg "KTX_REPO=${KTX_REPO}"
-      --build-arg "KTX_VERSION=${KTX_VERSION}" \
-      --build-arg "RRS_ARTIFACT_PREFIX=${INSTALL_PREFIX}" \
-      --build-arg "RRS_ADDONS=$([ "${ADDONS}" -eq 1 ] && echo ON || echo OFF)" \
-      --build-arg "RRS_APPIMAGE=$([ "${APPIMAGE}" -eq 1 ] && echo ON || echo OFF)"
+      --build-arg "KTX_VERSION=${KTX_VERSION}"
     )
 
-    # В режиме --deps-only собирается только стадия deps, и складывать её
-    # в основной тег нельзя: иначе --no-build ниже полез бы за артефактами в
-    # образ без собранного RRS. Поэтому используем отдельный тег с суффиксом.
-    BUILD_TAG="${IMAGE}"
-    if [[ "$DEPS_ONLY" -eq 1 ]]; then
-        BUILD_TAG="${IMAGE}-deps"
-        BUILD_ARGS+=(--target deps)
-    fi
+    if [[ "$NO_CACHE" -eq 1 ]]; then BUILD_ARGS+=(--no-cache); fi
+    if [[ "$PULL" -eq 1 ]]; then BUILD_ARGS+=(--pull); fi
 
-    [[ "$NO_CACHE" -eq 1 ]] && BUILD_ARGS+=(--no-cache)
-    [[ "$PULL" -eq 1 ]] && BUILD_ARGS+=(--pull)
-
-    BUILD_ARGS=(--tag "${BUILD_TAG}" "${BUILD_ARGS[@]}")
+    BUILD_ARGS=(--tag "${IMAGE}" "${BUILD_ARGS[@]}")
 
     "${DOCKER_BIN}" build "${BUILD_ARGS[@]}" "${ROOT_DIR}"
-    echo "==> Образ собран: ${BUILD_TAG}"
+    echo "==> Образ собран: ${IMAGE}"
 else
     echo "==> Пропуск сборки образа (--no-build), используется '${IMAGE}'"
     if ! "${DOCKER_BIN}" image inspect "${IMAGE}" >/dev/null 2>&1; then
@@ -213,74 +193,67 @@ fi
 
 if [[ "$DEPS_ONLY" -eq 1 ]]; then
     echo
-    echo "==> Готово: собрана только стадия зависимостей (${BUILD_TAG})."
+    echo "==> Готово: собран только образ зависимостей (${IMAGE})."
     echo "    Полная сборка: ${0}"
     exit 0
 fi
 
-# --- Выгрузка артефактов --------------------------------------------------
-if [[ "$EXPORT" -eq 1 ]]; then
+# --- Сборка прямо в рабочей папке ------------------------------------------
+# Папка проекта монтируется как /src/rrs, контейнер работает под текущим
+# пользователем — файлы dist/ и appimage/ создаются сразу с нужным владельцем.
+echo "==> Сборка в ${ROOT_DIR} (монтируется как /src/rrs)"
 
-    mkdir -p "${OUTPUT_DIR}"
-    OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
-
-    # Если в каталоге результата остались файлы прошлых запусков, созданные
-    # контейнером (root), текущий пользователь не сможет ни перезаписать их,
-    # ни сменить им владельца. Исправляем владельца через одноразовый контейнер.
-    if find "${OUTPUT_DIR}" ! -user "$(id -u)" -print -quit 2>/dev/null | grep -q .; then
-        echo "==> В ${OUTPUT_DIR} есть файлы не текущего пользователя, исправляю владельца"
-        "${DOCKER_BIN}" run --rm --volume "${OUTPUT_DIR}:/out" "${IMAGE}" \
-          sh -c "chown -R $(id -u):$(id -g) /out" || true
-    fi
-
-    echo "==> Копирование артефактов из образа в ${OUTPUT_DIR}"
-
-    # docker create + docker cp + docker rm: контейнер не запускается, копирование
-    # делает демон (файлы сразу принадлежат текущему пользователю), а контейнер
-    # гарантированно удаляется после завершения.
-    CONTAINER_ID="$("${DOCKER_BIN}" create "${IMAGE}")"
-    if [[ -z "${CONTAINER_ID}" ]]; then
-        echo "Ошибка: не удалось создать контейнер из образа ${IMAGE}." >&2
-        exit 1
-    fi
-
-    if ! "${DOCKER_BIN}" cp "${CONTAINER_ID}:${INSTALL_PREFIX}/." "${OUTPUT_DIR}/"; then
-        "${DOCKER_BIN}" rm -f "${CONTAINER_ID}" >/dev/null 2>&1 || true
-        echo "Ошибка: не удалось скопировать артефакты из контейнера." >&2
-        exit 1
-    fi
-
-    "${DOCKER_BIN}" rm "${CONTAINER_ID}" >/dev/null
-
-    # --- Маршруты -------------------------------------------------------------
-    # В образе их нет (сотни мегабайт, для сборки не нужны), поэтому копируем
-    # каталоги маршрутов из исходного дерева в <результат>/routes.
-    rrs_copy_routes "${ROUTES_SRC}" "${OUTPUT_DIR}/routes" "${ROUTES}"
-
-    # --- Аддоны и AppImage ----------------------------------------------------
-    # Проверяем не флаг, а результат: аддоны могли не собраться (манифест,
-    # поле install=false), а образ AppImage — не создаться, если make упал.
-    # modules/ есть в дистрибутиве всегда, поэтому печатаем его содержимое, а
-    # предупреждаем только когда каталога нет вовсе.
-    if [[ "$ADDONS" -eq 1 ]]; then
-        if [[ -d "${OUTPUT_DIR}/modules" ]]; then
-            echo "==> Аддоны в ${OUTPUT_DIR}/modules: $(ls "${OUTPUT_DIR}/modules" | sort | tr '\n' ' ')"
-        else
-            echo "ВНИМАНИЕ: аддоны запрошены (--addons), но каталога ${OUTPUT_DIR}/modules нет." >&2
-        fi
-    fi
-
-    if [[ "$APPIMAGE" -eq 1 ]]; then
-        if ! find "${OUTPUT_DIR}" -maxdepth 1 -name '*.AppImage' -print -quit 2>/dev/null | grep -q .; then
-            echo "ВНИМАНИЕ: образ AppImage запрошен (--appimage), но не найден в ${OUTPUT_DIR}." >&2
-        fi
-    fi
-
-    echo
-    echo "==> Готово. Результат сборки: ${OUTPUT_DIR}"
-    echo "    Содержимое: $(ls "${OUTPUT_DIR}" | sort | tr '\n' ' ')"
-    echo "    Пример: ${OUTPUT_DIR}/bin/launcher (или иной исполняемый файл из bin)"
-
-else
-  echo "==> Выгрузка артефактов пропущена (--build-only)"
+MAKE_ARGS=(
+  --no-print-directory
+  -C /src/rrs
+  -f scripts/Makefile.linux
+  "BUILD_TYPE=${BUILD_TYPE}"
+  "JOBS=${JOBS}"
+  "ROUTES=${ROUTES}"
+  "ROUTES_SRC=${ROUTES_SRC}"
+  "BUILD_DIR=/src/rrs/${BUILD_DIR}"
+  dist
+)
+if [[ "$ADDONS" -eq 1 ]]; then
+    MAKE_ARGS+=(dist-addons)
 fi
+if [[ "$APPIMAGE" -eq 1 ]]; then
+    MAKE_ARGS+=(appimage)
+fi
+
+"${DOCKER_BIN}" run --rm \
+    --user "$(id -u):$(id -g)" \
+    --volume "${ROOT_DIR}:/src/rrs" \
+    --workdir /src/rrs \
+    --env "HOME=/tmp" \
+    --env "APPIMAGE_EXTRACT_AND_RUN=1" \
+    "${IMAGE}" \
+    make "${MAKE_ARGS[@]}"
+
+# --- Проверка результата --------------------------------------------------
+echo
+if [[ ! -d "${ROOT_DIR}/dist" ]]; then
+    echo "Ошибка: каталог dist не создан — сборка не удалась." >&2
+    exit 1
+fi
+
+if [[ "$ADDONS" -eq 1 ]]; then
+    if [[ -d "${ROOT_DIR}/dist/modules" ]]; then
+        echo "==> Аддоны в dist/modules: $(ls "${ROOT_DIR}/dist/modules" | sort | tr '\n' ' ')"
+    else
+        echo "ВНИМАНИЕ: аддоны запрошены (--addons), но каталога dist/modules нет." >&2
+    fi
+fi
+
+if [[ "$APPIMAGE" -eq 1 ]]; then
+    if ! find "${ROOT_DIR}/appimage" -maxdepth 1 -name '*.AppImage' -print -quit 2>/dev/null | grep -q .; then
+        echo "ВНИМАНИЕ: образ AppImage запрошен (--appimage), но не найден в appimage/." >&2
+    fi
+fi
+
+if [[ -d "${ROOT_DIR}/dist/routes" ]]; then
+    echo "==> Маршруты в dist/routes: $(ls "${ROOT_DIR}/dist/routes" | sort | tr '\n' ' ')"
+fi
+
+echo "    Пример: ${ROOT_DIR}/dist/bin/launcher (или иной исполняемый файл из bin)"
+echo "==> Готово. Результат сборки: ${ROOT_DIR}/dist"

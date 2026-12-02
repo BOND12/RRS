@@ -19,12 +19,14 @@
 - Убунту (или другой Linux) с установленным и запущенным Docker;
 - `git` — для получения исходников;
 - доступ в интернет: `apt`, `git clone` (vsg, vsgImGui, KTX);
-- примерно 25 ГБ свободного места (образ + кеш сборки);
+- около 5 ГБ свободного места: образ зависимостей ~1,4 ГБ, каталог сборки
+  `build-docker/` ~2 ГБ, плюс кеш `docker build`;
 - место под результат: около 550 МБ на `dist/` без маршрутов и до 1,3 ГБ —
   со всеми четырьмя тестовыми маршрутами;
 - если нужен AppImage (цель `appimage`, в `all` не входит): ещё до 6 ГБ на
-  `appimage/` — там остаётся
-  и каталог `AppDir`, и сам образ; `appimagetool` в Docker-образе уже установлен;
+  `appimage/` — там остаётся и каталог `AppDir`, и сам образ; `appimagetool`
+  в Docker-образе уже установлен (в распакованном виде, поэтому работает
+  без FUSE и под обычным пользователем);
 - 64-разрядная ОС (артефакты собираются под `x86_64`).
 
 ## Быстрый старт
@@ -34,7 +36,10 @@ cd <путь к репозиторию>/RRS
 ./scripts/build_docker.sh
 ```
 
-Скрипт сам соберёт образ и выложит результат в `dist/`:
+Скрипт собирает образ зависимостей, а затем запускает сборку **прямо в этой
+папке**: она монтируется в контейнер как `/src/rrs`, контейнер работает под
+текущим пользователем. Файлы никуда не копируются (ни `docker cp`, ни
+исправления владельца), результат сразу остаётся в `dist/` и `appimage/`:
 
 ```
 dist/
@@ -47,27 +52,27 @@ dist/
   routes/     маршруты (копируются из каталога routes/ репозитория)
 ```
 
-Маршруты (около 750 МБ на все четыре тестовых полигона) в образ не входят: они
-не нужны на этапе компиляции, а их исключение из контекста сборки экономит время
-и трафик. Скрипт копирует их из `routes/` в `dist/routes/` после выгрузки
-артефактов — уже готовыми к запуску. К размеру `dist/` прибавьте размер
+Маршруты (около 750 МБ на все четыре тестовых полигона) в контекст `docker build`
+не входят: они не нужны на этапе компиляции, а их исключение экономит время и
+трафик. Копирует их цель `dist` (`scripts/make/dist_install.py`) — из `routes/`
+в `dist/routes/`, до запуска `appimage`, поэтому маршруты попадают **внутрь**
+образа AppImage, а не только рядом с ним. К размеру `dist/` прибавьте размер
 скопированных маршрутов.
 
 Полезные варианты запуска:
 
 | Команда | Что делает |
 |---|---|
-| `./scripts/build_docker.sh --build-only` | только собрать образ, без выгрузки |
-| `./scripts/build_docker.sh --no-build` | только выгрузить артефакты из готового образа |
-| `./scripts/build_docker.sh --deps-only` | собрать образ только с зависимостями |
-| `./scripts/build_docker.sh -j 8 -o dist` | 8 задач сборки, результат в `dist` |
+| `./scripts/build_docker.sh --deps-only` | собрать только образ зависимостей, RRS не собирать |
+| `./scripts/build_docker.sh --no-build` | не пересобирать образ, собрать RRS в существующем |
+| `./scripts/build_docker.sh -j 8` | 8 задач сборки |
 | `./scripts/build_docker.sh -t Debug` | отладочная сборка |
 | `./scripts/build_docker.sh --no-cache` | без кеша (нужно при смене версий зависимостей) |
 | `./scripts/build_docker.sh --routes experimental-polygon_v2.0_ktx` | положить в `dist/routes/` только один маршрут |
 | `./scripts/build_docker.sh --routes none` | не копировать маршруты вообще |
 | `RRS_ROUTES=... ./scripts/build_docker.sh` | то же через переменные `RRS_ROUTES` / `RRS_ROUTES_SRC` |
 | `./scripts/build_docker.sh --addons` | собрать аддоны (`make dist-addons`) и положить их в `dist/` |
-| `./scripts/build_docker.sh --appimage` | собрать образ `RRS-x86_64.AppImage` и положить его в `dist/` |
+| `./scripts/build_docker.sh --appimage` | собрать `appimage/RRS-x86_64.AppImage` (внутри — маршруты из `dist/routes/`) |
 
 Аддоны и образ AppImage по умолчанию **не собираются** — как и цель `all`,
 в которую они не входят. Оба флага независимы, их можно комбинировать; оба
@@ -87,23 +92,32 @@ dist/
 ## Ручная сборка в Docker (без скрипта)
 
 ```bash
+# 1. образ зависимостей (исходники RRS в него не копируются)
 docker build -f Dockerfile.ubuntu26.04 -t rrs-build:ubuntu-26.04 .
 
-# забрать результат из образа
-CID=$(docker create rrs-build:ubuntu-26.04)
-docker cp "$CID:/opt/rrs-dist/." dist/
-docker rm "$CID"
-
-# маршруты в образ не входят — скопировать их отдельно
-cp -a routes/. dist/routes/
+# 2. сборка прямо в рабочей папке: она монтируется как /src/rrs
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  --volume "$PWD:/src/rrs" \
+  --workdir /src/rrs \
+  --env HOME=/tmp \
+  --env APPIMAGE_EXTRACT_AND_RUN=1 \
+  rrs-build:ubuntu-26.04 \
+  make --no-print-directory -C /src/rrs -f scripts/Makefile.linux \
+    BUILD_DIR=/src/rrs/build-docker dist
 ```
 
-Аддоны и образ AppImage по умолчанию не собираются; при ручном запуске их
-включают аргументами `RRS_ADDONS` / `RRS_APPIMAGE`:
+Маршруты при этом копирует цель `dist` (до `appimage`), а аддоны и образ
+AppImage по умолчанию не собираются — их включают целями `dist-addons` и
+`appimage` соответственно:
 
 ```bash
-docker build -f Dockerfile.ubuntu26.04 -t rrs-build:ubuntu-26.04 \
-  --build-arg RRS_ADDONS=ON --build-arg RRS_APPIMAGE=ON .
+docker run --rm --user "$(id -u):$(id -g)" \
+  --volume "$PWD:/src/rrs" --workdir /src/rrs \
+  --env HOME=/tmp --env APPIMAGE_EXTRACT_AND_RUN=1 \
+  rrs-build:ubuntu-26.04 \
+  make --no-print-directory -C /src/rrs -f scripts/Makefile.linux \
+    dist dist-addons appimage
 ```
 
 ## Сборка без Docker (Убунту 26.04 и новее)
@@ -374,8 +388,11 @@ sudo chmod +x /usr/local/bin/appimagetool
 appimagetool --version
 ```
 
-В Docker-образе (`Dockerfile.ubuntu26.04`) `appimagetool` уже установлен, и
-`appimage` работает сразу после `./scripts/build_docker.sh`.
+В Docker-образе (`Dockerfile.ubuntu26.04`) `appimagetool` уже установлен, причём
+в распакованном виде: сам файл — тоже AppImage, а его runtime под обычным
+пользователем не работает (не может создать симлинку рядом с собой в
+`/usr/local/bin`). Поэтому `appimage` работает сразу после
+`./scripts/build_docker.sh --appimage`.
 
 Запуск готового образа:
 
@@ -502,18 +519,24 @@ cd bin
 
 ## Что происходит внутри образа
 
-1. **Стадия `deps`** — системные пакеты Убунту 26.04 (CMake 4.2, Ninja, Qt 6.10,
-   Vulkan, glslang, OpenAL, Lua 5.4, assimp, FreeType, SFML 3.0, sol2, X11/xcb)
-   и исходники, собранные вручную в `/opt/rrs-deps`:
-   `vsg` v1.1.18, `vsgXchange` v1.1.15, `vsgImGui` (ветка `master-RRS`),
-   `KTX-Software` (конкретный коммит `main`, см. ниже).
-2. **Стадия `build`** — сборка самого симулятора (`cmake --build` и
-   `cmake --install`) в `/opt/rrs-dist`, копирование `bin/`, `lib/`, `modules/`,
-   `plugins/`, `cfg/`, `data/`, `fonts/`, `themes/` и `README.md` из
-   `docs/DIST_LINUX_README.md`. Аддоны в образе не собираются: их собирают
-   отдельно целью `addons` и переносят целью `dist-addons`.
+**Стадия `deps`** — системные пакеты Убунту 26.04 (CMake 4.2, Ninja, Qt 6.10,
+Vulkan, glslang, OpenAL, Lua 5.4, assimp, FreeType, SFML 3.0, sol2, X11/xcb,
+libcurl) и исходники, собранные вручную в `/opt/rrs-deps`:
+`vsg` v1.1.18, `vsgXchange` v1.1.15, `vsgImGui` (ветка `master-RRS`),
+`KTX-Software` (конкретный коммит `main`, см. ниже). На этом образ заканчивается:
+исходники RRS в него не копируются.
 
-Слои кешируются: при изменении только кода RRS пересобирается последняя стадия.
+Сам симулятор собирается отдельным шагом — `docker run` с монтированием рабочей
+папки в `/src/rrs`. Цель `dist` (`cmake --build` + `cmake --install` +
+`scripts/make/dist_install.py`) выкладывает `bin/`, `lib/`, `modules/`,
+`plugins/`, `cfg/`, `data/`, `fonts/`, `themes/`, `README.md` из
+`docs/DIST_LINUX_README.md` и маршруты в `dist/routes/`. Каталог сборки —
+`build-docker/` (свой на контейнер: CMake хранит в кеше путь к исходникам, а
+внутри контейнера он другой). Аддоны в образе не собираются: их собирают
+отдельно целью `addons` и переносят целью `dist-addons`.
+
+Слои кешируются: при изменении только кода RRS пересобирается не образ, а
+шаг `docker run` — и он инкрементальный: каталог сборки лежит в рабочей папке.
 
 Версии зависимостей задаются через `ARG` в Dockerfile (значения по умолчанию —
 те же, что в `scripts/versions.env`) или переменные окружения
@@ -631,7 +654,7 @@ done | awk '/not found/{print $1}' | sort -u
 | `Не найден .../Dockerfile.ubuntu26.04` | файл сборки переименован или отсутствует; путь можно задать через `RRS_DOCKERFILE` |
 | `ОШИБКА: не найден appimagetool` при `appimage` | установите `appimagetool` (см. «AppImage») или укажите путь: `APPIMAGETOOL=/path/to/appimagetool` |
 | `dlopen(): error ... libfuse.so.2` при запуске AppImage | нет FUSE: запускайте с `APPIMAGE_EXTRACT_AND_RUN=1` |
-| `Образ ... не найден` при `--no-build` | сначала соберите образ: `./scripts/build_docker.sh --build-only` |
+| `Образ ... не найден` при `--no-build` | сначала соберите образ: `./scripts/build_docker.sh --deps-only` |
 | Список маршрутов в лаунчере пуст | лаунчер запущен не из `bin/`; корень комплекта вычисляется от рабочего каталога, см. «Запуск собранного» |
 | В `dist/routes/` нет маршрутов | каталог `routes/` пуст или не загружен, либо задан `ROUTES=none`; список задаётся переменными `ROUTES` и `ROUTES_SRC` |
 | `Could not find a package configuration file ... Qt6LinguistTools` (нативная сборка) | не установлен `qt6-tools-dev` — без него не собирается лаунчер |

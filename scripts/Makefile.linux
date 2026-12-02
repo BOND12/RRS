@@ -436,7 +436,9 @@ dist-addons: addons
 # --- AppImage --------------------------------------------------------------
 # Образ собирается из готового дистрибутива: содержимое $(DIST_DIR) копируется
 # в $(APPIMAGE_DIR)/AppDir, туда же кладутся AppRun, .desktop и значок.
-# Цель зависит только от dist, поэтому образ можно собрать без аддонов:
+# Цель зависит от dist, поэтому маршруты (dist/routes) раскладываются РАНЬШЕ
+# упаковки и попадают внутрь образа, а не копируются после его готовности.
+# Собрать образ можно и без аддонов:
 #   make -f scripts/Makefile.linux appimage
 # Сборка образа запускается только явно; в all она не входит.
 appimage: dist
@@ -456,10 +458,10 @@ appimage-clean:
 # --- Очистка ---------------------------------------------------------------
 clean:
 	@echo "==> Полная очистка"
-	rm -rf "$(BUILD_DIR)" "$(DIST_DIR)" "$(DEPS_ROOT)" \
+	rm -rf "$(BUILD_DIR)" "$(ROOT_DIR)/build-docker" "$(DIST_DIR)" "$(DEPS_ROOT)" \
 	    "$(APPIMAGE_DIR)" "$(ROOT_DIR)/external_addons"
 	rm -rf "$(ROOT_DIR)/bin" "$(ROOT_DIR)/lib" "$(ROOT_DIR)/modules" "$(ROOT_DIR)/plugins"
-	echo "Удалены: build, dist, .deps, appimage, external_addons, bin, lib, modules, plugins"
+	echo "Удалены: build, build-docker, dist, .deps, appimage, external_addons, bin, lib, modules, plugins"
 
 clean-artifacts:
 	@echo "==> Очистка артефактов: build и dist (зависимости и аддоны сохранены)"
