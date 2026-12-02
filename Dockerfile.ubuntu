@@ -31,6 +31,17 @@ RUN apt-get update \
         squashfs-tools \
     && rm -rf /var/lib/apt/lists/*
 
+# Упаковщик AppImage (цель appimage в scripts/Makefile.linux). В make он не
+# скачивается, поэтому ставится в образ. squashfs-tools (mksquashfs) уже
+# установлен выше; fuse3 нужен только для запуска готового образа без
+# распаковки — в контейнере FUSE обычно нет, поэтому make сам включает
+# APPIMAGE_EXTRACT_AND_RUN=1.
+ARG APPIMAGETOOL_VERSION=continuous
+RUN curl -fSL "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage" \
+        -o /usr/local/bin/appimagetool \
+    && chmod +x /usr/local/bin/appimagetool \
+    && APPIMAGE_EXTRACT_AND_RUN=1 appimagetool --version
+
 # Зависимости, доступные пакетами Убунту:
 #   CMake и Ninja — штатно (репозиторий Kitware больше не нужен);
 #   Qt 6 (Core, Gui, Widgets, Xml, Network, OpenGL, Pdf, SerialBus, LinguistTools);

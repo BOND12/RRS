@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=@NAME@
+Name[ru]=@NAME@ — симулятор железной дороги
+Comment=Railway simulator
+Comment[ru]=Симулятор железной дороги
+Exec=AppRun
+Icon=@NAME@
+Terminal=false
+Categories=Game;Simulation;
+Keywords=railway;train;simulator;RRS;
+StartupNotify=true

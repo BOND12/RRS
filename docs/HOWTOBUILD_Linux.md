@@ -26,7 +26,10 @@
 - примерно 5 ГБ свободного места (образ и кеш сборки) плюс место под результат:
   около 550 МБ на `dist/` без маршрутов и до 1,3 ГБ — со всеми четырьмя
   тестовыми маршрутами;
-- 64-разрядная ОС (артефакты собираются под `x86_64`).
+- 64-разрядная ОС (артефакты собираются под `x86_64`);
+- если нужен AppImage (цель `appimage`, в `all` не входит): ещё до 6 ГБ на
+  `appimage/` — там остаётся и каталог `AppDir`, и сам образ; упаковщик
+  `appimagetool` в Docker-образе уже установлен.
 
 ## Быстрый старт
 
@@ -156,6 +159,8 @@ make -C . -f scripts/Makefile.linux dist JOBS=16
 | `dist` | `cmake --install`, артефакты и маршруты в `dist/` |
 | `addons` | загрузка и сборка аддонов в `external_addons/` |
 | `dist-addons` | перенос собранных аддонов в `dist/` |
+| `appimage` | упаковка `dist/` в `appimage/RRS-x86_64.AppImage` (нужен `appimagetool`) |
+| `appimage-clean` | удаление каталога `appimage/` вместе с образом |
 | `clean` | полная очистка (см. ниже) |
 | `clean-artifacts` | очистка только `build/` и `dist/` |
 
@@ -212,6 +217,11 @@ all → dist-addons → addons → dist → simulator → check + deps
 | `DEPS_PREFIX`, `DEPS_SRC_DIR`, `EXTRA_PREFIX_PATH` | префикс зависимостей, исходники, дополнительный `CMAKE_PREFIX_PATH` |
 | `ROUTES`, `ROUTES_SRC` | список маршрутов (`all` / `none` / имена) и их исходный каталог |
 | `ADDONS_CONFIG`, `ADDONS_FLAGS`, `ADDONS_DIR`, `SDK_DIR` | конфиг аддонов, флаги `addons.py`, каталог аддонов, каталог SDK |
+| `APPIMAGE_DIR`, `APPIMAGE_NAME`, `APPIMAGE_ARCH` | каталог сборки, имя образа и архитектура (по умолчанию `appimage/`, `RRS`, `x86_64`) |
+| `APPIMAGE_ENTRY` | исполняемый файл из `bin/`, который запускает образ (по умолчанию `launcher`) |
+| `APPIMAGE_FULL` | `1` — в образ входят `data/` и `routes/`, `0` — только симулятор (около 100 МБ) |
+| `APPIMAGE_EXCLUDE` | файл со списками исключений для `mksquashfs` |
+| `APPIMAGETOOL`, `APPIMAGE_RUNTIME` | путь к упаковщику и к готовому runtime AppImage (нужны для сборки без сети) |
 
 ### 2.1 Аддоны (цели `addons` и `dist-addons`)
 
@@ -302,6 +312,72 @@ make -f scripts/Makefile.linux clean BUILD_DIR=build-debug \
 - после `clean` зависимости (VulkanSceneGraph, vsgXchange, vsgImGui, KTX)
   собираются заново — это 10–20 минут; если пересборка не нужна, собирайте
   зависимости отдельно: `./scripts/build_linux.sh deps`.
+
+### 2.3 AppImage (цель `appimage`)
+
+Упаковка готового дистрибутива в один файл, который запускается на другой
+системе без установки зависимостей:
+
+```bash
+./scripts/build_linux.sh appimage            # полный образ: data + маршруты
+./scripts/build_linux.sh appimage APPIMAGE_FULL=0   # только симулятор, быстрая проверка
+```
+
+Что происходит:
+
+1. `dist/` копируется в `appimage/AppDir/`;
+2. `scripts/appimage/collect-libs.sh` переносит в `AppDir/usr/plugins` плагины
+   Qt (платформы, стили, форматы изображений) и копирует в `AppDir/usr/lib` все
+   библиотеки, от которых зависят бинарники, модули и плагины;
+3. `appimagetool` упаковывает `AppDir` в `appimage/RRS-x86_64.AppImage`.
+
+Что не упаковывается: glibc и загрузчик (`ld-linux`) — образ запускается на
+любом дистрибутиве с подходящим glibc, а не только на том, где собирался.
+Остальные системные библиотеки (Qt, Vulkan, OpenGL, X11, xcb, звук) лежат
+внутри образа.
+
+Требования к системе для упаковки:
+
+| Что | Зачем |
+|---|---|
+| `appimagetool` | упаковка `AppDir` в файл; ставится отдельно, в make не скачивается |
+| `squashfs-tools` | `mksquashfs`, который вызывает `appimagetool` |
+| `fuse3` (необязательно) | запуск образа без распаковки; если FUSE нет, make сам включает `APPIMAGE_EXTRACT_AND_RUN=1` |
+
+Установка `appimagetool` (один раз):
+
+```bash
+sudo curl -fSL -o /usr/local/bin/appimagetool \
+    https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+sudo chmod +x /usr/local/bin/appimagetool
+appimagetool --version
+```
+
+В Docker-образе (`Dockerfile.ubuntu`) `appimagetool` уже установлен, и
+`appimage` работает сразу после `./scripts/build_docker.sh appimage`.
+
+Запуск готового образа:
+
+```bash
+chmod +x appimage/RRS-x86_64.AppImage
+./appimage/RRS-x86_64.AppImage
+```
+
+Если FUSE в системе нет, образ запускается с распаковкой:
+
+```bash
+APPIMAGE_EXTRACT_AND_RUN=1 ./appimage/RRS-x86_64.AppImage
+```
+
+Особенности:
+
+- `appimage` зависит только от `dist`, поэтому образ можно собрать без аддонов:
+  `./scripts/build_linux.sh appimage`; по умолчанию (без аргументов) образ не
+  собирается — ни `build_linux.sh`, ни `build_linux_with_addons.sh`;
+- `APPIMAGE_FULL=0` исключает `data/` и `routes/` — образ выходит около
+  100 МБ вместо гигабайтов, это удобно для проверки самой упаковки;
+- `appimage-clean` удаляет каталог `appimage/` целиком (вместе с образом);
+- `clean` также убирает `appimage/`.
 
 ### 3. Ручная сборка (только cmake)
 
@@ -535,6 +611,8 @@ done | awk '/not found/{print $1}' | sort -u
 | `vsg::Instance::create(...) failed to create VkInstance` | нет Vulkan-драйвера: `sudo apt install mesa-vulkan-drivers` |
 | `Не найден .../Dockerfile.ubuntu` | файл образа переименован или отсутствует; путь можно задать через `RRS_DOCKERFILE` |
 | `Образ ... не найден` при `--no-build` | сначала соберите образ: `./scripts/build_docker.sh` (без `--no-build`) |
+| `ОШИБКА: не найден appimagetool` при `appimage` | установите `appimagetool` (см. «AppImage») или укажите путь: `APPIMAGETOOL=/path/to/appimagetool` |
+| `dlopen(): error ... libfuse.so.2` при запуске AppImage | нет FUSE: запускайте с `APPIMAGE_EXTRACT_AND_RUN=1` |
 | Список маршрутов в лаунчере пуст | лаунчер запущен не из `bin/`; корень комплекта вычисляется от рабочего каталога, см. «Запуск собранного» |
 | В `dist/routes/` нет маршрутов | каталог `routes/` пуст или не загружен, либо задан `ROUTES=none`; список задаётся переменными `ROUTES` и `ROUTES_SRC` |
 | `Could not find a package configuration file ... Qt6LinguistTools` (нативная сборка) | не установлен `qt6-tools-dev` — без него не собирается лаунчер |

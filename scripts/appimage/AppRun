@@ -1,0 +1,29 @@
+#!/bin/bash
+# AppRun — точка входа AppImage: запускается вместо ./bin/launcher.
+#
+# Что делает:
+#   1. находит каталог AppDir по своему расположению (образ может быть
+#      смонтирован в любом месте, поэтому абсолютные пути не годятся);
+#   2. добавляет к путям поиска библиотек каталоги внутри образа: usr/lib —
+#      системные зависимости, собранные при упаковке, lib — библиотеки
+#      зависимостей RRS (у бинарников RPATH $ORIGIN/../lib, но он не мешает);
+#   3. указывает Qt, где лежат плагины (платформенные, стили, форматы
+#      изображений), иначе Qt ищет их в системном каталоге и падает с
+#      «could not load the Qt platform plugin "xcb"»;
+#   4. делает текущим каталогом корень AppDir, чтобы относительные пути
+#      (routes, cfg, data, logs, screenshots) работали как при обычном запуске.
+#
+# Системный glibc и загрузчик в образ не входят — они берутся из системы.
+set -euo pipefail
+
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+
+# Порядок важен: usr/lib — системные библиотеки, собранные в образ,
+# lib — зависимости RRS, modules — модули, которые ссылаются друг на друга
+# (у них RUNPATH только $ORIGIN/../lib, поэтому connector-ALSN.so иначе не
+# находит trajectory-ALSN.so).
+export LD_LIBRARY_PATH="$here/usr/lib:$here/lib:$here/modules${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export QT_PLUGIN_PATH="$here/usr/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+
+cd "$here"
+exec "$here/bin/${RRS_APPIMAGE_ENTRY:-@ENTRY@}" "$@"
