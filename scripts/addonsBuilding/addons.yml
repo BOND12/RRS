@@ -160,7 +160,7 @@ addons:
   - name: ra3
     description: Дизель-поезд (рельсовый автобус) РА3 для пригородных перевозок
     url: https://codeberg.org/RRS-dev/ra3.git
-    branch: devel                                  # ветка по умолчанию: devel
+    branch: devel-for-1.10.0                       # ветка под текущий SDK
     commit: ""                                     # пусто — последний коммит ветки; иначе фиксация (sha)
     subdirectory: ""                               # "" — весь репозиторий; иначе путь внутри репозитория
     license: GPL-2.0
@@ -176,7 +176,7 @@ addons:
   - name: cisterns_pack
     description: Пакет вагонов-цистерн для перевозки наливных грузов
     url: https://codeberg.org/RRS-dev/cisterns_pack.git
-    branch: devel                                  # ветка по умолчанию: devel
+    branch: devel-for-1.10.0                       # ветка под текущий SDK
     commit: ""                                     # пусто — последний коммит ветки; иначе фиксация (sha)
     subdirectory: ""                               # "" — весь репозиторий; иначе путь внутри репозитория
     license: GPL-2.0
