@@ -111,7 +111,7 @@ addons:
   - name: ep1m                                     # в репозитории дополнительно есть msud-display
     description: Пассажирский магистральный электровоз переменного тока ЭП1М
     url: https://github.com/maisvendoo/ep1m.git
-    branch: devel                                  # ветка по умолчанию: devel
+    branch: devel-for-1.10.0                       # ветка под текущий SDK
     commit: ""                                     # пусто — последний коммит ветки; иначе фиксация (sha)
     subdirectory: ""                               # "" — весь репозиторий; иначе путь внутри репозитория
     license: GPL-2.0
@@ -140,11 +140,11 @@ addons:
       install: true
 
   # --- ТЭМ15 -----------------------------------------------------------------
-  #  Ветка по умолчанию — master (ветки devel в репозитории нет).
+  #  Ветка под текущий SDK.
   - name: tem15
     description: Маневровый тепловоз с гидропередачей ТЭМ15
     url: https://codeberg.org/RRS-dev/tem15.git
-    branch: master                                 # основная ветка репозитория: master
+    branch: devel-for-1.10.0                       # ветка под текущий SDK
     commit: ""                                     # пусто — последний коммит ветки; иначе фиксация (sha)
     subdirectory: ""                               # "" — весь репозиторий; иначе путь внутри репозитория
     license: GPL-2.0
